@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 
 	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
@@ -30,20 +31,69 @@ func PluginQuotaSupported(identity entities.UsageIdentity) *bool {
 	return new(identity.QuotaPluginID != nil && *identity.QuotaPluginID == id)
 }
 
+// PluginQuotaSupported checks the same configured binding for display, inspection and refresh.
+func (s *Service) PluginQuotaSupported(identity entities.UsageIdentity) *bool {
+	if binding, ok := s.pluginBindings.Lookup(identity.Type); ok {
+		return new(s.genericPluginSupported(identity, binding))
+	}
+	return PluginQuotaSupported(identity)
+}
+
+type syncedPlugin struct {
+	provider string
+	// 仅用于同步提交时淘汰旧任务。重新启用立即写回本地行，不必等下一轮同步。
+	disabledAtSync bool
+}
+
+func (s *Service) genericPluginSupported(identity entities.UsageIdentity, binding pluginquota.Binding) bool {
+	snapshot := s.syncedPlugins.Load()
+	return snapshot != nil && s.registry.genericClient != nil && (identity.Disabled == nil || !*identity.Disabled) &&
+		matchesGenericPlugin(identity, binding) && (*snapshot)[strings.TrimSpace(identity.Identity)].provider == normalizeIdentityType(identity.Type)
+}
+
+// pluginTaskMatches 在 refreshMu 内复验任务归属，包括同步前读取、同步后才入队或发布的旧凭据。
+func (s *Service) pluginTaskMatches(index, identityType string) bool {
+	snapshot := s.syncedPlugins.Load()
+	if snapshot == nil {
+		return true
+	}
+	provider := normalizeIdentityType(identityType)
+	if current, plugin := (*snapshot)[index]; plugin {
+		return current.provider != "" && current.provider == provider
+	}
+	_, generic := s.pluginBindings.Lookup(provider)
+	return !generic && pluginquota.ID(provider) == ""
+}
+
 // ReconcilePluginQuotas 只在完整凭证快照提交后清除丢失能力的任务。
 // worker 写回前已有任务指针检查，删除后不会把旧额度重新放进缓存。
 func (s *Service) ReconcilePluginQuotas(identities []entities.UsageIdentity) {
-	available := make(map[string]string)
-	for _, identity := range identities {
-		if ok := PluginQuotaSupported(identity); ok != nil && *ok {
-			available[strings.TrimSpace(identity.Identity)] = normalizeIdentityType(identity.Type)
+	// 与 repository.normalizeUsageIdentities 一致：去空白后首条生效。
+	// 倒序覆盖无需再建 seen 表，首条不具备能力时也不能采纳后面的重复项。
+	plugins := make(map[string]syncedPlugin)
+	for _, identity := range slices.Backward(identities) {
+		index := strings.TrimSpace(identity.Identity)
+		if index == "" {
+			continue
 		}
+		plugin := syncedPlugin{provider: normalizeIdentityType(identity.Type)}
+		if binding, generic := s.pluginBindings.Lookup(identity.Type); generic {
+			// 无有效声明仍要占住索引，防止旧内置渠道继续写缓存。
+			if !matchesGenericPlugin(identity, binding) {
+				plugin.provider = ""
+			}
+			plugin.disabledAtSync = identity.Disabled != nil && *identity.Disabled
+		} else if ok := PluginQuotaSupported(identity); ok == nil || !*ok {
+			delete(plugins, index)
+			continue
+		}
+		plugins[index] = plugin
 	}
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
+	s.syncedPlugins.Store(&plugins)
 	for index, task := range s.refreshTasks {
-		provider := normalizeIdentityType(task.Type)
-		if pluginquota.ID(provider) != "" && available[index] != provider {
+		if plugins[index].disabledAtSync || !s.pluginTaskMatches(index, task.Type) {
 			delete(s.refreshTasks, index)
 		}
 	}

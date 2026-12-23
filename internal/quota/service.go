@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
@@ -23,6 +24,7 @@ type QuotaHistoryChangeNotifier interface {
 }
 
 type ServiceOptions struct {
+	QuotaPluginProviders             pluginquota.Bindings
 	RefreshWorkerLimit               int
 	QuotaUpstreamResponsesEnabled    bool
 	UsageHeaderSnapshotFlushInterval time.Duration
@@ -37,8 +39,12 @@ type ServiceOptions struct {
 }
 
 type Service struct {
-	db       *gorm.DB
-	registry ProviderRegistry
+	db             *gorm.DB
+	registry       ProviderRegistry
+	pluginBindings pluginquota.Bindings
+	// Published only after a full credential sync commits. Persisted plugin IDs
+	// from older versions are not evidence that CPA advertised quota support.
+	syncedPlugins atomic.Pointer[map[string]syncedPlugin]
 	// quotaUpstreamResponsesEnabled 控制刷新任务是否把 CPA 转发的完整上游响应写入最新限额缓存。
 	quotaUpstreamResponsesEnabled bool
 
@@ -190,6 +196,7 @@ func NewServiceWithRegistryAndOptions(db *gorm.DB, registry ProviderRegistry, op
 	service := &Service{
 		db:                                 db,
 		registry:                           registry,
+		pluginBindings:                     options.QuotaPluginProviders,
 		quotaUpstreamResponsesEnabled:      options.QuotaUpstreamResponsesEnabled,
 		refreshTasks:                       make(map[string]*RefreshTaskRecord),
 		resetInFlight:                      make(map[string]struct{}),
@@ -424,6 +431,12 @@ func (s *Service) check(ctx context.Context, request CheckRequest, beforeSubscri
 }
 
 func (s *Service) resolveQuotaHandlerForIdentity(identity entities.UsageIdentity) (string, ProviderHandler, bool) {
+	if binding, configured := s.pluginBindings.Lookup(identity.Type); configured {
+		if !s.genericPluginSupported(identity, binding) {
+			return "", nil, false
+		}
+		return normalizeIdentityType(identity.Type), genericPluginProvider{s.registry.genericClient, binding}, true
+	}
 	if supported := PluginQuotaSupported(identity); supported != nil {
 		if !*supported {
 			return "", nil, false
